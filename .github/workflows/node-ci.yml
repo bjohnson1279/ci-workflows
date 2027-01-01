@@ -19,11 +19,31 @@ on:
         type: boolean
         default: true
       postgres:
-        description: Start PostgreSQL 16 and set DATABASE_URL and TEST_DATABASE_URL.
+        description: Start PostgreSQL and set DATABASE_URL and TEST_DATABASE_URL.
+        type: boolean
+        default: false
+      postgres-version:
+        description: PostgreSQL major version.
+        type: string
+        default: "16"
+      redis:
+        description: Start Redis and set REDIS_URL and TEST_REDIS_URL.
+        type: boolean
+        default: false
+      redis-version:
+        description: Redis major version.
+        type: string
+        default: "8"
+      dynamodb:
+        description: Start DynamoDB Local and set DYNAMODB_ENDPOINT.
         type: boolean
         default: false
       setup-command:
         description: Shell command to run after installing, such as generating a client or migrating.
+        type: string
+        default: ""
+      check-command:
+        description: Shell command to run after the build, for checks that are specific to the project.
         type: string
         default: ""
       docker:
@@ -58,9 +78,11 @@ jobs:
 
       - name: Start PostgreSQL
         if: inputs.postgres
+        env:
+          VERSION: ${{ inputs.postgres-version }}
         run: |
           docker run -d --name ci-postgres -p 127.0.0.1:5432:5432 \
-            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ci_test postgres:16-alpine
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ci_test "postgres:$VERSION-alpine"
           # Check over TCP: the image's first, temporary server listens only on a socket.
           for _ in $(seq 1 30); do
             if docker exec ci-postgres pg_isready -q -h 127.0.0.1 -U postgres -d ci_test; then
@@ -73,6 +95,40 @@ jobs:
           done
           docker logs ci-postgres
           echo "::error::PostgreSQL did not become ready within 30 seconds."
+          exit 1
+
+      - name: Start Redis
+        if: inputs.redis
+        env:
+          VERSION: ${{ inputs.redis-version }}
+        run: |
+          docker run -d --name ci-redis -p 127.0.0.1:6379:6379 "redis:$VERSION-alpine"
+          for _ in $(seq 1 30); do
+            if [ "$(docker exec ci-redis redis-cli ping 2>/dev/null)" = PONG ]; then
+              echo "REDIS_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
+              echo "TEST_REDIS_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-redis
+          echo "::error::Redis did not become ready within 30 seconds."
+          exit 1
+
+      - name: Start DynamoDB Local
+        if: inputs.dynamodb
+        run: |
+          docker run -d --name ci-dynamodb -p 127.0.0.1:8000:8000 amazon/dynamodb-local:3.3.2
+          for _ in $(seq 1 30); do
+            # Any HTTP reply means that it is up; an unsigned request gets a 400.
+            if curl -s -o /dev/null http://127.0.0.1:8000; then
+              echo "DYNAMODB_ENDPOINT=http://127.0.0.1:8000" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-dynamodb
+          echo "::error::DynamoDB Local did not become ready within 30 seconds."
           exit 1
 
       - name: Set up the project
@@ -121,6 +177,12 @@ jobs:
       - name: Build
         if: steps.scripts.outputs.build
         run: npm run build
+
+      - name: Run project checks
+        if: inputs.check-command != ''
+        env:
+          CHECK_COMMAND: ${{ inputs.check-command }}
+        run: bash -euo pipefail -c "$CHECK_COMMAND"
 
   docker:
     name: Docker build

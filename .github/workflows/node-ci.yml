@@ -1,0 +1,137 @@
+name: Node CI
+
+# Shared CI for npm projects. Call it from another repository with:
+#   uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@v1
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version.
+        type: string
+        default: "24"
+      install:
+        description: Run npm ci. Set to false for a project with no dependencies and no lockfile.
+        type: boolean
+        default: true
+      tests:
+        description: Require a test script. Set to false only for a project that has no tests yet.
+        type: boolean
+        default: true
+      postgres:
+        description: Start PostgreSQL 16 and set DATABASE_URL and TEST_DATABASE_URL.
+        type: boolean
+        default: false
+      setup-command:
+        description: Shell command to run after installing, such as generating a client or migrating.
+        type: string
+        default: ""
+      docker:
+        description: Build the image from the Dockerfile in the repository root.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, typecheck, test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.install && 'npm' || '' }}
+          package-manager-cache: ${{ inputs.install }}
+
+      - name: Install dependencies
+        if: inputs.install
+        run: npm ci
+
+      - name: Start PostgreSQL
+        if: inputs.postgres
+        run: |
+          docker run -d --name ci-postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ci_test postgres:16-alpine
+          # Check over TCP: the image's first, temporary server listens only on a socket.
+          for _ in $(seq 1 30); do
+            if docker exec ci-postgres pg_isready -q -h 127.0.0.1 -U postgres -d ci_test; then
+              url="postgresql://postgres:postgres@127.0.0.1:5432/ci_test?schema=public"
+              echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
+              echo "TEST_DATABASE_URL=$url" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-postgres
+          echo "::error::PostgreSQL did not become ready within 30 seconds."
+          exit 1
+
+      - name: Set up the project
+        if: inputs.setup-command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+
+      - name: Find the scripts to run
+        id: scripts
+        env:
+          REQUIRE_TESTS: ${{ inputs.tests }}
+        run: |
+          has() { node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$1"; }
+          for name in lint typecheck build; do
+            if has "$name"; then
+              echo "$name=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::package.json has no $name script, so that step is skipped."
+            fi
+          done
+          if has test:coverage; then
+            echo "test=test:coverage" >> "$GITHUB_OUTPUT"
+          elif has test; then
+            echo "test=test" >> "$GITHUB_OUTPUT"
+            echo "::notice::package.json has no test:coverage script, so coverage is not checked."
+          elif [ "$REQUIRE_TESTS" = true ]; then
+            echo "::error::package.json has no test script. Add one, or pass tests: false."
+            exit 1
+          fi
+
+      - name: Lint
+        if: steps.scripts.outputs.lint
+        run: npm run lint
+
+      - name: Typecheck
+        if: steps.scripts.outputs.typecheck
+        run: npm run typecheck
+
+      - name: Test
+        if: steps.scripts.outputs.test
+        env:
+          TEST_SCRIPT: ${{ steps.scripts.outputs.test }}
+        run: npm run "$TEST_SCRIPT"
+
+      - name: Build
+        if: steps.scripts.outputs.build
+        run: npm run build
+
+  docker:
+    name: Docker build
+    if: inputs.docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build -t ci-image .
